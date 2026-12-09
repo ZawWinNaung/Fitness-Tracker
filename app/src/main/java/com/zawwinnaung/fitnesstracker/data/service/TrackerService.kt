@@ -3,11 +3,16 @@ package com.zawwinnaung.fitnesstracker.data.service
 import android.annotation.SuppressLint
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Build
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.lifecycle.LifecycleService
 import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationCallback
@@ -15,6 +20,7 @@ import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.Priority
 import com.zawwinnaung.fitnesstracker.R
+import com.zawwinnaung.fitnesstracker.data.repository.LocationRepository
 import com.zawwinnaung.fitnesstracker.domain.model.RoutePoint
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
@@ -22,33 +28,25 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import javax.inject.Inject
-import kotlin.time.Duration.Companion.milliseconds
-import android.content.pm.ServiceInfo
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
-import androidx.core.app.ServiceCompat
 import kotlin.getValue
+import kotlin.time.Duration.Companion.milliseconds
 
 @AndroidEntryPoint
 class TrackerService : LifecycleService(), SensorEventListener {
     @Inject
     lateinit var fusedLocationClient: FusedLocationProviderClient
+
+    @Inject
+    lateinit var locationRepository: LocationRepository
+
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val sensorManager by lazy { getSystemService(SENSOR_SERVICE) as SensorManager }
     private var stepCounterSensor: Sensor? = null
     private var initialStepCount = -1f
 
     companion object {
-        val trackingState = MutableStateFlow(false)
-        val elapsedTime = MutableStateFlow(0L)
-        val routePoints = MutableStateFlow<List<RoutePoint>>(emptyList())
-        val currentSteps = MutableStateFlow(0)
-
         const val ACTION_START = "ACTION_START"
         const val ACTION_STOP = "ACTION_STOP"
         const val EXTRA_ACTIVITY_TYPE = "EXTRA_ACTIVITY_TYPE"
@@ -62,21 +60,18 @@ class TrackerService : LifecycleService(), SensorEventListener {
     private val locationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
             super.onLocationResult(result)
-            result.locations.forEach { location ->
-                val newPoint = RoutePoint(
-                    latitude = location.latitude,
-                    longitude = location.longitude
-                )
-                routePoints.value += newPoint
+            val newPoints = result.locations.map { location ->
+                RoutePoint(latitude = location.latitude, longitude = location.longitude)
+            }
+            if (newPoints.isNotEmpty()) {
+                locationRepository.addRoutePoints(newPoints)
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        elapsedTime.value = 0L
-        routePoints.value = emptyList()
-        currentSteps.value = 0
+        locationRepository.resetTrackingData()
         when (intent?.action) {
             ACTION_START -> {
                 val currentActivityType = intent.getStringExtra(EXTRA_ACTIVITY_TYPE) ?: "Walking"
@@ -130,14 +125,14 @@ class TrackerService : LifecycleService(), SensorEventListener {
             foregroundServiceType
         )
 
-        trackingState.value = true
+        locationRepository.setTrackingState(true)
     }
 
     private fun startTimer() {
         serviceScope.launch {
-            while (trackingState.value) {
+            while (locationRepository.isTracking.value) {
                 delay(1000L.milliseconds)
-                elapsedTime.value++
+                locationRepository.incrementTime()
             }
         }
     }
@@ -162,7 +157,7 @@ class TrackerService : LifecycleService(), SensorEventListener {
 
     override fun onSensorChanged(event: SensorEvent?) {
         if (event?.sensor?.type == Sensor.TYPE_STEP_DETECTOR) {
-            currentSteps.value += 1
+            locationRepository.incrementSteps()
         }
     }
 
@@ -170,7 +165,7 @@ class TrackerService : LifecycleService(), SensorEventListener {
     }
 
     private fun stopForegroundService() {
-        trackingState.value = false
+        locationRepository.setTrackingState(false)
         fusedLocationClient.removeLocationUpdates(locationCallback)
         sensorManager.unregisterListener(this)
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -179,6 +174,8 @@ class TrackerService : LifecycleService(), SensorEventListener {
 
     override fun onDestroy() {
         super.onDestroy()
+        fusedLocationClient.removeLocationUpdates(locationCallback)
+        sensorManager.unregisterListener(this)
         serviceScope.cancel()
     }
 }
